@@ -1,0 +1,17 @@
+{
+  "name": "apex-front-labs",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+  "dev": "concurrently -n \"BACKEND,FRONTEND\" -c \"cyan,blue\" \"npm --prefix backend run dev\" \"npm --prefix frontend run dev\""
+},
+
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}
