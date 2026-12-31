@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useState, useEffect, useRef } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { PolarEmbedCheckout } from '@polar-sh/checkout/embed';
 import { CheckCircle2, CreditCard, Lock, AlertCircle, ArrowRight } from 'lucide-react';
 import Modal from './Modal';
 import { useStore } from '../context/StoreContext';
@@ -19,9 +20,21 @@ export default function CheckoutModal({
 }) {
   const { user, isDemoMode, completeDemoCheckout, createCheckoutSession } = useStore();
   const { pushToast } = useToast();
+  const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState('');
   const [result, setResult] = useState(null);
+  const embedRef = useRef(null);
+
+  useEffect(() => {
+    PolarEmbedCheckout.init();
+    return () => {
+      if (embedRef.current) {
+        embedRef.current.close();
+        embedRef.current = null;
+      }
+    };
+  }, []);
 
   if (!isOpen || !item) return null;
 
@@ -73,7 +86,20 @@ export default function CheckoutModal({
         setResult({ order: session.order, licenses: session.licenses || [] });
         pushToast('Free template unlocked by server.', 'success');
       } else if (session?.checkoutUrl && isSafeHttpUrl(session.checkoutUrl)) {
-        window.location.assign(session.checkoutUrl);
+        const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+        const checkout = await PolarEmbedCheckout.create(session.checkoutUrl, { theme });
+        embedRef.current = checkout;
+
+        onClose();
+
+        checkout.addEventListener('success', () => {
+          pushToast('Payment received! Unlocking your download...', 'success');
+          navigate('/account/downloads');
+        });
+
+        checkout.addEventListener('close', () => {
+          embedRef.current = null;
+        });
       } else {
         setErrMsg(
           'Payment session created. Waiting for server webhook confirmation before unlocking downloads.'
@@ -85,7 +111,6 @@ export default function CheckoutModal({
       setBusy(false);
     }
   };
-
   return (
     <Modal
       isOpen={isOpen}
@@ -103,7 +128,7 @@ export default function CheckoutModal({
         result
           ? 'Your license key and archive are ready inside My Downloads.'
           : isDemoMode
-            ? 'Simulated Lemon Squeezy / Paddle-style checkout for demonstration only. No real card is charged.'
+            ? 'Simulated checkout for demonstration only. No real card is charged.'
             : 'Prices, coupons, and license activation are verified on the server.'
       }
       size="md"
@@ -168,14 +193,12 @@ export default function CheckoutModal({
             <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
-                <strong>Demo mode only:</strong> This simulated checkout mimics a hosted
-                Lemon Squeezy / Paddle screen and stores a demo order in your browser. It is not
-                connected to a payment processor and is not secure.
+                <strong>Demo mode only:</strong> This simulated checkout stores a demo order in your
+                browser. It is not connected to a payment processor and is not secure.
               </span>
             </div>
           )}
 
-          {/* Order summary */}
           <div className="rounded-lg border border-line bg-surface-alt p-4 space-y-2.5 text-sm">
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -254,13 +277,13 @@ export default function CheckoutModal({
               >
                 <Lock className="h-4 w-4" aria-hidden="true" />
                 {busy
-                  ? 'Creating Checkout Session...'
+                  ? 'Opening Secure Checkout...'
                   : isFree
                     ? 'Claim Free License'
-                    : `Continue to Hosted Checkout (${formatCurrency(total)})`}
+                    : `Pay Now (${formatCurrency(total)})`}
               </button>
               <p className="text-center text-xs text-ink-muted">
-                Downloads unlock only after server-verified payment webhook confirmation.
+                Downloads unlock immediately after server-verified payment confirmation.
               </p>
             </div>
           )}

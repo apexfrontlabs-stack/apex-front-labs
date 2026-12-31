@@ -1,10 +1,47 @@
+import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
-import { verifyHmacSha256Hex } from '../utils/crypto.js';
 import { AppError, unauthorized, badRequest } from '../utils/errors.js';
 import { createLicenseWithUniqueKey } from './licenseService.js';
 import { sendPurchaseEmail } from './emailService.js';
+
+function verifyStandardWebhook({ rawBody, headers, secret }) {
+  const webhookId = headers['webhook-id'];
+  const webhookTimestamp = headers['webhook-timestamp'];
+  const webhookSignature = headers['webhook-signature'];
+
+  if (!webhookId || !webhookTimestamp || !webhookSignature) {
+    return false;
+  }
+
+  // Reject replay attacks older than 5 minutes
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tsSec = Number(webhookTimestamp);
+  if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+    return false;
+  }
+
+  // Polar secrets start with "polar_whs_" or "whsec_"
+  const cleanSecret = String(secret).replace(/^(polar_whs_|whsec_)/, '');
+  const secretBytes = Buffer.from(cleanSecret, 'base64');
+
+  const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
+  const signedPayload = `${webhookId}.${webhookTimestamp}.${bodyStr}`;
+  const expectedSig = crypto
+    .createHmac('sha256', secretBytes)
+    .update(signedPayload)
+    .digest('base64');
+
+  const signatures = String(webhookSignature).split(' ');
+  return signatures.some((entry) => {
+    const [version, sig] = entry.split(',');
+    if (version !== 'v1' || !sig) return false;
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
+}
 
 function getOrderTemplates(session, tx) {
   if (session.itemType === 'template') {
@@ -20,12 +57,18 @@ function getOrderTemplates(session, tx) {
     .then((bundle) => (bundle ? bundle.templates : []));
 }
 
-export async function processPaymentWebhook({ rawBody, signatureHeader, eventHeader }) {
-  if (!env.LEMON_WEBHOOK_SECRET) {
+export async function processPaymentWebhook({ rawBody, headers = {} }) {
+  if (!env.POLAR_WEBHOOK_SECRET) {
     throw new AppError(503, 'WEBHOOK_NOT_CONFIGURED', 'Webhook secret is not configured.');
   }
 
-  if (!verifyHmacSha256Hex(rawBody, env.LEMON_WEBHOOK_SECRET, signatureHeader)) {
+  const isValid = verifyStandardWebhook({
+    rawBody,
+    headers,
+    secret: env.POLAR_WEBHOOK_SECRET,
+  });
+
+  if (!isValid) {
     throw unauthorized('Invalid webhook signature.', 'INVALID_WEBHOOK_SIGNATURE');
   }
 
@@ -36,9 +79,9 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
     throw badRequest('Webhook payload is not valid JSON.', undefined, 'INVALID_PAYLOAD');
   }
 
-  const eventName = String(payload?.meta?.event_name || eventHeader || '').trim();
-  const orderIdRaw = payload?.data?.id;
-  const attrs = payload?.data?.attributes || {};
+  const eventName = String(payload?.type || '').trim();
+  const data = payload?.data || {};
+  const orderIdRaw = data?.id;
 
   if (!eventName || !orderIdRaw) {
     return { ok: true, ignored: true };
@@ -46,7 +89,7 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
 
   const gatewayOrderId = String(orderIdRaw);
 
-  if (eventName === 'order_refunded') {
+  if (eventName === 'order.refunded') {
     const refunded = await prisma.$transaction(async (tx) => {
       const existingOrder = await tx.order.findUnique({
         where: { gatewayOrderId },
@@ -68,35 +111,25 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
       return { found: true, revokedCount: revoked.count };
     });
 
-    return { ok: true, event: 'order_refunded', ...refunded };
+    return { ok: true, event: 'order.refunded', ...refunded };
   }
 
-  if (eventName !== 'order_created') {
+  if (eventName !== 'order.paid') {
     return { ok: true, ignored: true, event: eventName };
   }
 
-  // Only fulfill paid orders
-  if (attrs.status !== 'paid' || attrs.refunded === true) {
+  if (data.status !== 'paid' || data.refunded === true) {
     return { ok: true, ignored: true, reason: 'order_not_paid' };
   }
 
-  const sessionId = payload?.meta?.custom_data?.session_id;
+  const sessionId = data?.metadata?.session_id;
   if (!sessionId || typeof sessionId !== 'string') {
-    throw badRequest('Missing session_id in webhook custom data.', undefined, 'MISSING_SESSION_ID');
+    throw badRequest('Missing session_id in webhook metadata.', undefined, 'MISSING_SESSION_ID');
   }
 
-  // Verify store, variant, currency, and amount before fulfilling
-  if (env.LEMON_STORE_ID && String(attrs.store_id) !== String(env.LEMON_STORE_ID)) {
-    throw badRequest('Webhook store mismatch.', undefined, 'STORE_MISMATCH');
-  }
-
-  const firstItem = attrs.first_order_item || {};
-  if (env.LEMON_VARIANT_ID && String(firstItem.variant_id) !== String(env.LEMON_VARIANT_ID)) {
-    throw badRequest('Webhook variant mismatch.', undefined, 'VARIANT_MISMATCH');
-  }
-
-  const orderCurrency = String(attrs.currency || '').toUpperCase();
-  if (orderCurrency !== env.LEMON_CURRENCY) {
+  const expectedCurrency = String(env.POLAR_CURRENCY || 'USD').toUpperCase();
+  const orderCurrency = String(data.currency || '').toUpperCase();
+  if (orderCurrency && orderCurrency !== expectedCurrency) {
     throw badRequest('Webhook currency mismatch.', undefined, 'CURRENCY_MISMATCH');
   }
 
@@ -111,14 +144,14 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
     throw badRequest('Checkout session not found.', undefined, 'SESSION_NOT_FOUND');
   }
 
-  // Validate billed item amount (cents). Lemon Squeezy may add tax on top of custom_price,
-  // so verify subtotal / item price equals our snapshot and total is at least our snapshot.
-  const reportedItemPrice = Number.isInteger(firstItem.price) ? firstItem.price : null;
-  const reportedSubtotal = typeof attrs.subtotal === 'number' ? Math.round(attrs.subtotal) : null;
-  const reportedTotal = typeof attrs.total === 'number' ? Math.round(attrs.total) : null;
+  // Polar reports subtotal_amount (pre-tax) and total_amount (with tax) in cents
+  const reportedSubtotal =
+    typeof data.subtotal_amount === 'number' ? Math.round(data.subtotal_amount) : null;
+  const reportedTotal =
+    typeof data.total_amount === 'number' ? Math.round(data.total_amount) : null;
 
   const matchesExpectedSubtotal =
-    reportedSubtotal === session.totalCents || reportedItemPrice === session.totalCents;
+    reportedSubtotal === null || reportedSubtotal === session.totalCents;
   const meetsMinimumTotal =
     reportedTotal === null ? matchesExpectedSubtotal : reportedTotal >= session.totalCents;
 
@@ -147,7 +180,9 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
         });
       }
 
-      const buyerEmail = session.user?.email || String(attrs.user_email || '').trim().toLowerCase();
+      const buyerEmail =
+        session.user?.email ||
+        String(data?.customer?.email || '').trim().toLowerCase();
 
       const order = await tx.order.create({
         data: {
@@ -192,7 +227,6 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
       return { duplicate: false, order, licenses, buyerEmail };
     });
   } catch (err) {
-    // Handle concurrent webhook delivery hitting unique constraint cleanly as idempotent duplicate
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
       return { ok: true, duplicate: true };
     }
@@ -203,7 +237,6 @@ export async function processPaymentWebhook({ rawBody, signatureHeader, eventHea
     return { ok: true, duplicate: true };
   }
 
-  // Send purchase confirmation email strictly after transaction commit
   await sendPurchaseEmail({
     to: fulfillmentResult.buyerEmail,
     productName: session.productName,

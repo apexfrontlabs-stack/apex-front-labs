@@ -60,8 +60,8 @@ export async function resolvePurchasableItem({ itemType, itemId, licenseType }, 
   throw badRequest('Invalid item type.', { itemType: 'Must be "template" or "bundle".' });
 }
 
-async function createLemonSqueezyCheckout({ session, user }) {
-  if (!env.LEMON_CONFIGURED) {
+async function createPolarCheckout({ session, user }) {
+  if (!env.POLAR_ACCESS_TOKEN || !env.POLAR_PRODUCT_ID) {
     throw new AppError(
       503,
       'PAYMENT_PROVIDER_UNCONFIGURED',
@@ -69,53 +69,40 @@ async function createLemonSqueezyCheckout({ session, user }) {
     );
   }
 
-  const response = await fetch('https://api.lemonsqueezy.com/v1/checkouts', {
+  const polarApiBase =
+    env.POLAR_ENV === 'sandbox'
+      ? 'https://polar.sh'
+      : 'https://polar.sh';
+
+  const response = await fetch(polarApiBase, {
     method: 'POST',
     headers: {
-      Accept: 'application/vnd.api+json',
-      'Content-Type': 'application/vnd.api+json',
-      Authorization: `Bearer ${env.LEMON_API_KEY}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${env.POLAR_ACCESS_TOKEN}`,
     },
     body: JSON.stringify({
-      data: {
-        type: 'checkouts',
-        attributes: {
-          custom_price: session.totalCents,
-          product_options: {
-            name: session.productName,
-            description: `${session.licenseType === 'extended' ? 'Extended' : 'Standard'} License`,
-            redirect_url: `${env.FRONTEND_URL}/account/downloads`,
-          },
-          checkout_data: {
-            email: user.email,
-            name: user.name,
-            custom: {
-              session_id: session.id,
-            },
-          },
-        },
-        relationships: {
-          store: {
-            data: {
-              type: 'stores',
-              id: String(env.LEMON_STORE_ID),
-            },
-          },
-          variant: {
-            data: {
-              type: 'variants',
-              id: String(env.LEMON_VARIANT_ID),
-            },
-          },
-        },
+      products: [String(env.POLAR_PRODUCT_ID)],
+      amount: session.totalCents,
+      currency: String(env.POLAR_CURRENCY || 'usd').toLowerCase(),
+      customer_email: user.email,
+      customer_name: user.name,
+      success_url: `${env.FRONTEND_URL}/account/downloads?checkout_id={CHECKOUT_ID}`,
+      metadata: {
+        session_id: session.id,
+        product_name: session.productName,
+        license_type: session.licenseType,
       },
     }),
   });
 
   if (!response.ok) {
     const errorPayload = await response.json().catch(() => null);
-    const providerDetail = errorPayload?.errors?.[0]?.detail;
-    console.error('[LemonSqueezy:CheckoutError]', response.status, providerDetail || '');
+    const providerDetail =
+      typeof errorPayload?.detail === 'string'
+        ? errorPayload.detail
+        : errorPayload?.detail?.[0]?.msg;
+    console.error('[Polar:CheckoutError]', response.status, providerDetail || '');
     throw new AppError(
       502,
       'PAYMENT_PROVIDER_ERROR',
@@ -124,8 +111,8 @@ async function createLemonSqueezyCheckout({ session, user }) {
   }
 
   const body = await response.json();
-  const checkoutUrl = body?.data?.attributes?.url;
-  const providerCheckoutId = body?.data?.id ? String(body.data.id) : null;
+  const checkoutUrl = body?.url;
+  const providerCheckoutId = body?.id ? String(body.id) : null;
 
   if (!checkoutUrl || typeof checkoutUrl !== 'string') {
     throw new AppError(
@@ -164,6 +151,8 @@ export async function createCheckoutSession({
     totalCents = evaluation.totalCents;
   }
 
+  const currencyCode = String(env.POLAR_CURRENCY || 'USD').toUpperCase();
+
   // Free / 100%-discounted checkout path
   if (totalCents === 0) {
     const result = await prisma.$transaction(async (tx) => {
@@ -192,7 +181,7 @@ export async function createCheckoutSession({
           itemId,
           productName: item.productName,
           licenseType,
-          currency: env.LEMON_CURRENCY,
+          currency: currencyCode,
           subtotalCents: item.subtotalCents,
           discountCents,
           totalCents: 0,
@@ -240,7 +229,6 @@ export async function createCheckoutSession({
       return { order, licenses };
     });
 
-    // Send confirmation email strictly after DB commit
     await sendPurchaseEmail({
       to: user.email,
       productName: item.productName,
@@ -254,11 +242,11 @@ export async function createCheckoutSession({
     };
   }
 
-  // Enforce minimum payable amount for hosted provider checkout
-  if (env.LEMON_MIN_CHARGE_CENTS > 0 && totalCents < env.LEMON_MIN_CHARGE_CENTS) {
-    const minDollars = (env.LEMON_MIN_CHARGE_CENTS / 100).toFixed(2);
+  const minChargeCents = Number(env.POLAR_MIN_CHARGE_CENTS ?? 50);
+  if (minChargeCents > 0 && totalCents < minChargeCents) {
+    const minDollars = (minChargeCents / 100).toFixed(2);
     throw badRequest(
-      `Total after discount must be at least $${minDollars} ${env.LEMON_CURRENCY} for card checkout.`,
+      `Total after discount must be at least $${minDollars} ${currencyCode} for card checkout.`,
       { couponCode: `Discounted total is below the $${minDollars} minimum charge.` },
       'BELOW_MINIMUM_CHARGE'
     );
@@ -271,7 +259,7 @@ export async function createCheckoutSession({
       itemId,
       productName: item.productName,
       licenseType,
-      currency: env.LEMON_CURRENCY,
+      currency: currencyCode,
       subtotalCents: item.subtotalCents,
       discountCents,
       totalCents,
@@ -282,7 +270,7 @@ export async function createCheckoutSession({
   });
 
   try {
-    const { checkoutUrl, providerCheckoutId } = await createLemonSqueezyCheckout({
+    const { checkoutUrl, providerCheckoutId } = await createPolarCheckout({
       session,
       user,
     });

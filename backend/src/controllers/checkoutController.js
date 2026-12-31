@@ -29,13 +29,9 @@ export async function createSession(req, res) {
 }
 
 export async function handlePaymentWebhook(req, res) {
-  const signatureHeader = req.headers['x-signature'];
-  const eventHeader = req.headers['x-event-name'];
-
   const result = await processPaymentWebhook({
     rawBody: req.body,
-    signatureHeader,
-    eventHeader,
+    headers: req.headers,
   });
 
   res.status(200).json(result);

@@ -11,7 +11,6 @@ function isValidHttpOrigin(value) {
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    // Ensure origin-only (no path/query/hash)
     return parsed.origin === value;
   } catch {
     return false;
@@ -90,18 +89,18 @@ const envSchema = z
     ADMIN_PASSWORD: optionalNonEmptyString,
     ADMIN_NAME: optionalNonEmptyString,
 
-    LEMON_API_KEY: optionalNonEmptyString,
-    LEMON_STORE_ID: optionalNonEmptyString,
-    LEMON_VARIANT_ID: optionalNonEmptyString,
-    LEMON_WEBHOOK_SECRET: optionalNonEmptyString,
-    LEMON_CURRENCY: z
+    POLAR_ENV: z.enum(['sandbox', 'production']).default('production'),
+    POLAR_ACCESS_TOKEN: optionalNonEmptyString,
+    POLAR_PRODUCT_ID: optionalNonEmptyString,
+    POLAR_WEBHOOK_SECRET: optionalNonEmptyString,
+    POLAR_CURRENCY: z
       .string()
       .default('USD')
       .transform((val) => val.trim().toUpperCase())
       .refine((val) => /^[A-Z]{3}$/.test(val), {
-        message: 'LEMON_CURRENCY must be a 3-letter ISO 4217 code (e.g. USD)',
+        message: 'POLAR_CURRENCY must be a 3-letter ISO 4217 code (e.g. USD)',
       }),
-    LEMON_MIN_CHARGE_CENTS: z.coerce.number().int().min(0).default(50),
+    POLAR_MIN_CHARGE_CENTS: z.coerce.number().int().min(0).default(50),
 
     SMTP_HOST: optionalNonEmptyString,
     SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
@@ -125,7 +124,6 @@ const envSchema = z
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
 
-    // Secure cookie required for SameSite=None and in production
     const effectiveSecure = isProd ? true : data.COOKIE_SECURE;
     if (data.COOKIE_SAMESITE === 'none' && !effectiveSecure) {
       ctx.addIssue({
@@ -156,14 +154,6 @@ const envSchema = z
           code: 'custom',
           path: ['STORAGE_PROVIDER'],
           message: 'STORAGE_PROVIDER must be "s3" or "r2" in production (local disk storage is dev-only)',
-        });
-      }
-
-      if (!data.LEMON_WEBHOOK_SECRET) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['LEMON_WEBHOOK_SECRET'],
-          message: 'LEMON_WEBHOOK_SECRET is required in production',
         });
       }
 
@@ -240,11 +230,10 @@ export const env = Object.freeze({
   TRUST_PROXY_VALUE: parseTrustProxy(data.TRUST_PROXY),
   COOKIE_SECURE_EFFECTIVE: isProduction ? true : data.COOKIE_SECURE,
   EMAIL_CONFIGURED: Boolean(data.SMTP_HOST && data.SMTP_USER && data.SMTP_PASS),
-  LEMON_CONFIGURED: Boolean(
-    data.LEMON_API_KEY &&
-      data.LEMON_STORE_ID &&
-      data.LEMON_VARIANT_ID &&
-      data.LEMON_WEBHOOK_SECRET
+  POLAR_CONFIGURED: Boolean(
+    data.POLAR_ACCESS_TOKEN &&
+      data.POLAR_PRODUCT_ID &&
+      data.POLAR_WEBHOOK_SECRET
   ),
   STORAGE_IS_CLOUD: data.STORAGE_PROVIDER === 's3' || data.STORAGE_PROVIDER === 'r2',
 });
